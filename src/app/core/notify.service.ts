@@ -1,10 +1,17 @@
 import { Injectable, signal } from '@angular/core';
+import { ApiFailure } from './api-failure';
 
 export type ToastKind = 'info' | 'success' | 'error';
 export interface Toast {
   id: number;
   kind: ToastKind;
   message: string;
+}
+
+export function toApiError(e: unknown): { message: string; details?: string[] } {
+  if (e instanceof ApiFailure) return { message: e.message, details: e.details };
+  if (e instanceof Error) return { message: e.message };
+  return { message: String(e) };
 }
 
 @Injectable({ providedIn: 'root' })
@@ -19,6 +26,9 @@ export class NotifyService {
   }
   error(message: string): void {
     this.push(message, 'error');
+  }
+  ok(message: string): void {
+    this.push(message, 'success', 3500);
   }
   success(message: string): void {
     this.push(message, 'success', 3500);

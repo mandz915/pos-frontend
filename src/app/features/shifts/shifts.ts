@@ -41,7 +41,7 @@ import { NotifyService, toApiError } from '../../core/notify.service';
           <p-button label="Open shift" size="large" (onClick)="open()" />
         </div>
       }
-      @if (msg()) { <p-message severity="error" [text]="msg()" /> }
+      @if (msg()) { <p-message severity="error">{{ msg() }}</p-message> }
     </p-card>
     @if (report(); as r) {
       <p-card header="Shift report">

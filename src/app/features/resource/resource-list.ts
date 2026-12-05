@@ -39,7 +39,7 @@ interface Dlg { title: string; method: string; url: string; body: string; hint?:
       @if (cfg.csvPath) { <p-button label="Download CSV" icon="pi pi-download" severity="secondary" size="large" (onClick)="csv()" /> }
       <p-button icon="pi pi-refresh" severity="secondary" size="large" (onClick)="load(page())" aria-label="Reload" />
     </div>
-    @if (error()) { <p-message severity="error" [text]="error()" /> }
+    @if (error()) { <p-message severity="error">{{ error() }}</p-message> }
     <p-table [value]="rows()" styleClass="p-datatable-sm" [scrollable]="true">
       <ng-template #header><tr>@for (c of cols(); track c) { <th>{{ c }}</th> }<th></th></tr></ng-template>
       <ng-template #body let-r>
@@ -62,11 +62,11 @@ interface Dlg { title: string; method: string; url: string; body: string; hint?:
 
   <p-dialog [header]="dlg()?.title ?? ''" [visible]="!!dlg()" (visibleChange)="!$event && dlg.set(null)" [modal]="true" [style]="{width:'36rem'}">
     @if (dlg(); as d) {
-      @if (d.hint) { <p-message severity="info" [text]="d.hint" /> }
+      @if (d.hint) { <p-message severity="info">{{ d.hint }}</p-message> }
       @if (d.readOnly) { <pre class="receipt">{{ d.body }}</pre> }
       @else {
         <textarea [ngModel]="d.body" (ngModelChange)="d.body = $event" rows="12" style="width:100%;font-family:monospace" aria-label="JSON body"></textarea>
-        @if (dlgError()) { <p-message severity="error" [text]="dlgError()" /> }
+        @if (dlgError()) { <p-message severity="error">{{ dlgError() }}</p-message> }
         <p><p-button label="Submit" size="large" (onClick)="submit()" /></p>
       }
     }

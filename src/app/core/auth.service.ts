@@ -82,6 +82,12 @@ export class AuthService {
     return required.some((r) => mine.includes(r));
   }
 
+  hasAny(...required: Role[]): boolean {
+    if (!required.length) return this.isAuthenticated();
+    const mine = this.roles();
+    return required.some((r) => mine.includes(r));
+  }
+
   homeUrl(): string {
     const mine = this.roles();
     if (mine.includes('PLATFORM_ADMIN')) return '/platform';

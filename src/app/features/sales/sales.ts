@@ -55,7 +55,7 @@ import { NotifyService, toApiError } from '../../core/notify.service';
           <p-button label="Refund selected" severity="danger" (onClick)="refund(v.sale.id)" />
         </div>
       }
-      @if (err()) { <p-message severity="error" [text]="err()" /> }
+      @if (err()) { <p-message severity="error">{{ err() }}</p-message> }
     </p-card>
   }`,
 })
