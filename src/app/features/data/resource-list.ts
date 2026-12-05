@@ -97,7 +97,7 @@ export class ResourceListComponent implements OnInit {
     this.active().range && (!this.from() || !this.to() || this.from() > this.to()) ? 'Pick a valid range: From must not be after To.' : null,
   );
   private readonly extra = computed<Record<string, string>>(() =>
-    this.active().range ? { from: this.from(), to: this.to() } : {},
+    this.active().range ? { from: this.from(), to: this.to() } : ({} as Record<string, string>),
   );
   protected readonly pages = computed(() => Math.max(1, Math.ceil((this.total() ?? 0) / this.size)));
   protected readonly columns = computed(() => {
