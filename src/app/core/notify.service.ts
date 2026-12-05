@@ -1,20 +1,29 @@
-import { HttpErrorResponse } from '@angular/common/http';
-import { Injectable, inject } from '@angular/core';
-import { MessageService } from 'primeng/api';
-import { ApiError } from './models';
+import { Injectable, signal } from '@angular/core';
 
-export function toApiError(e: unknown): ApiError {
-  if (e instanceof HttpErrorResponse) {
-    const b = e.error as Partial<ApiError> | null;
-    return { status: e.status, message: b?.message || e.statusText || 'Request failed', details: b?.details ?? [], error: b?.error, path: b?.path };
-  }
-  return { status: 0, message: 'Unexpected error' };
+export type ToastKind = 'info' | 'success' | 'error';
+export interface Toast {
+  id: number;
+  kind: ToastKind;
+  message: string;
 }
 
-/** Same API as before, now rendered through PrimeNG's p-toast. */
 @Injectable({ providedIn: 'root' })
 export class NotifyService {
-  private ms = inject(MessageService);
-  error(detail: string) { this.ms.add({ severity: 'error', summary: 'Error', detail, life: 6000 }); }
-  ok(detail: string) { this.ms.add({ severity: 'success', summary: 'Done', detail, life: 3000 }); }
+  private nextId = 1;
+  readonly toasts = signal<Toast[]>([]);
+
+  push(message: string, kind: ToastKind = 'info', ms = 6000): void {
+    const id = this.nextId++;
+    this.toasts.update((t) => [...t, { id, kind, message }]);
+    setTimeout(() => this.dismiss(id), ms);
+  }
+  error(message: string): void {
+    this.push(message, 'error');
+  }
+  success(message: string): void {
+    this.push(message, 'success', 3500);
+  }
+  dismiss(id: number): void {
+    this.toasts.update((t) => t.filter((x) => x.id !== id));
+  }
 }

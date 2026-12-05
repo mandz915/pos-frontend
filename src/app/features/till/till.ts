@@ -1,182 +1,473 @@
 import { Component, OnInit, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
-import { ButtonModule } from 'primeng/button';
-import { CardModule } from 'primeng/card';
-import { DialogModule } from 'primeng/dialog';
-import { InputTextModule } from 'primeng/inputtext';
-import { MessageModule } from 'primeng/message';
-import { SelectModule } from 'primeng/select';
-import { TableModule } from 'primeng/table';
-import { TagModule } from 'primeng/tag';
-import { ApiService } from '../../core/api.service';
+import { firstValueFrom } from 'rxjs';
+import { AiApi } from '../../core/api/ai.api';
+import { CatalogApi } from '../../core/api/resource.api';
+import { SalesApi, ShiftsApi } from '../../core/api/sales.api';
 import { AuthService } from '../../core/auth.service';
-import { PageResult, PaymentMethod, Product, SaleView, Shift } from '../../core/models';
-import { NotifyService, toApiError } from '../../core/notify.service';
+import { LineInput, PaymentInput, PaymentMethod, Product, Sale, SaleLine, SaleView, Shift, TaxInput } from '../../core/models';
+import { NotifyService } from '../../core/notify.service';
+import { TerminalService } from '../../core/terminal.service';
+import { uuid } from '../../core/util';
+import { MoneyPipe } from '../../shared/money.pipe';
 
-interface CartLine { productId: number; quantity: number; }
-interface PayLine { method: PaymentMethod; amount: number; }
+type Card = Pick<Product, 'id' | 'sku' | 'name' | 'price' | 'effectivePrice'> & { reason?: string };
 
 @Component({
   selector: 'app-till',
-  imports: [FormsModule, RouterLink, ButtonModule, CardModule, DialogModule, InputTextModule, MessageModule, SelectModule, TableModule, TagModule],
+  imports: [FormsModule, RouterLink, MoneyPipe],
   template: `
-  @if (!shift()) {
-    <p-card header="Till"><p>No open shift. <a routerLink="/shifts">Open a shift</a> to start selling.</p></p-card>
-  } @else {
-  <div class="grid">
-    <p-card header="Products">
-      <div class="row">
-        <input pInputText [(ngModel)]="query" placeholder="Scan barcode / SKU or type name" (keyup.enter)="find()" style="flex:1" autofocus>
-        <p-button label="Find" icon="pi pi-search" size="large" (onClick)="find()" />
+    @if (!shiftChecked()) {
+      <p class="muted">Loading shift…</p>
+    } @else if (terminal.terminalId() === null) {
+      <div class="card center">
+        <h2>This till is not set up</h2>
+        <p class="muted">Choose which terminal this device is, then open a shift.</p>
+        <a class="btn primary" routerLink="/shift">Set up till</a>
       </div>
-      @if (results().length) {
-        <p-table [value]="results()" styleClass="p-datatable-sm">
-          <ng-template #body let-p>
-            <tr><td>{{ p.name }} <span class="muted">{{ p.sku }}</span></td>
-                <td class="num">{{ p.price }}</td>
-                <td><p-button label="Add" size="large" (onClick)="add(p)" /></td></tr>
-          </ng-template>
-        </p-table>
-      }
-      @if (error()) { <p-message severity="error" [text]="error()" /> }
-    </p-card>
+    } @else if (!shift()) {
+      <div class="card center">
+        <h2>No open shift</h2>
+        <p class="muted">Open a shift before selling.</p>
+        <a class="btn primary" routerLink="/shift">Open shift</a>
+      </div>
+    } @else {
+      <div class="till">
+        <section>
+          <div class="card">
+            <form class="row" (submit)="search($event)">
+              <input class="grow" name="q" [(ngModel)]="query" autocomplete="off"
+                [placeholder]="useAi() ? 'Describe it: cold drinks under 50' : 'Scan barcode, SKU or name'" />
+              <button class="btn primary" type="submit" [disabled]="searching()">Search</button>
+              <label class="row"><input type="checkbox" name="ai" [ngModel]="useAi()" (ngModelChange)="useAi.set($event)" /> ✨ AI search</label>
+            </form>
+            @if (interpretation()) {
+              <p class="ai-note">AI understood: {{ interpretation() }}</p>
+            }
+            <div class="grid">
+              @for (p of results(); track p.id) {
+                <button type="button" class="btn tile" (click)="add(p.id)">
+                  <b>{{ p.name }}</b>
+                  <small>{{ p.sku }}</small>
+                  <span>{{ (p.effectivePrice ?? p.price) | money }}</span>
+                  @if (p.reason) { <small>{{ p.reason }}</small> }
+                </button>
+              } @empty {
+                @if (searched()) { <p class="muted">No products found.</p> }
+              }
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn" type="button" (click)="openHeld()">Held sales</button>
+            <span class="muted">Shift #{{ shift()!.id }}</span>
+          </div>
+        </section>
 
-    <p-card>
-      <ng-template #title>Cart @if (view(); as v) { <p-tag [value]="v.sale.status" /> }</ng-template>
-      @if (view(); as v) {
-        <p-table [value]="v.lines" styleClass="p-datatable-sm">
-          <ng-template #body let-l>
-            <tr>
-              <td>{{ l.name }}<br><span class="muted">{{ l.unitPrice }} each</span></td>
-              <td><div class="row">
-                  <p-button icon="pi pi-minus" severity="secondary" size="large" (onClick)="change(l.productId, -1)" />
-                  <strong>{{ l.quantity }}</strong>
-                  <p-button icon="pi pi-plus" severity="secondary" size="large" (onClick)="change(l.productId, 1)" /></div></td>
-              <td class="num">{{ l.lineTotal }}</td>
-            </tr>
-          </ng-template>
-        </p-table>
-        <p class="num">Subtotal {{ v.sale.subtotal }} · Discount {{ v.sale.discountTotal }} · Tax {{ v.sale.taxTotal }}</p>
-        <h3 class="num" data-testid="total">Total {{ v.sale.total }}</h3>
+        <section class="card">
+          <h2>Cart @if (busy()) { <small class="muted">updating…</small> }</h2>
+          @for (l of lines(); track l.id) {
+            <div class="cartline">
+              <div>
+                <b>{{ l.name }}</b>
+                <div class="muted">{{ l.unitPrice | money }} × {{ l.quantity }}
+                  @if (l.discountTotal > 0) { · −{{ l.discountTotal | money }} {{ l.promotionCode }} }
+                  @if (l.taxOverridden) { · tax {{ l.taxCode }} {{ l.taxRate }}% }
+                </div>
+                @if (editTax() === l.productId) {
+                  <div class="row">
+                    <input style="width:90px" name="tc" [(ngModel)]="taxCode" placeholder="Code" />
+                    <input style="width:80px" name="tr" type="number" [(ngModel)]="taxRate" placeholder="%" />
+                    <label class="row"><input type="checkbox" name="ti" [(ngModel)]="taxIncl" /> incl.</label>
+                    <button class="btn sm primary" type="button" (click)="applyTax(l.productId)">Apply</button>
+                  </div>
+                }
+              </div>
+              <div class="qty">
+                <button class="btn sm" type="button" (click)="bump(l.productId, -1)" aria-label="Less">−</button>
+                <b>{{ l.quantity }}</b>
+                <button class="btn sm" type="button" (click)="bump(l.productId, 1)" aria-label="More">+</button>
+              </div>
+              <div class="right">
+                <b>{{ l.lineTotal | money }}</b><br />
+                <button class="btn sm" type="button" (click)="toggleTax(l)">Tax</button>
+                <button class="btn sm danger" type="button" (click)="remove(l.productId)" aria-label="Remove">✕</button>
+              </div>
+            </div>
+          } @empty {
+            <p class="muted">Cart is empty. Scan or search to add items.</p>
+          }
 
-        @if (v.sale.status === 'OPEN') {
-          <div class="row">
-            <input pInputText [(ngModel)]="coupon" placeholder="Coupon code" style="flex:1">
-            <p-button label="Apply" severity="secondary" size="large" (onClick)="applyCoupon()" />
-          </div>
-          <h3>Payment</h3>
-          <div class="row">
-            <p-select [options]="methods" [(ngModel)]="payMethod" size="large" />
-            <input pInputText type="number" [(ngModel)]="payAmount" placeholder="Amount" aria-label="Amount">
-            <p-button label="Add payment" severity="secondary" size="large" (onClick)="addPay()" />
-          </div>
-          @for (p of pays(); track $index) { <div>{{ p.method }} {{ p.amount }}</div> }
-          <p class="muted">Paid {{ paid() }} of {{ v.sale.total }}</p>
-          <div class="row">
-            <p-button label="Checkout" icon="pi pi-check" size="large" (onClick)="checkout()" [disabled]="busy() || !v.lines.length" />
-            <p-button label="Hold" severity="secondary" size="large" (onClick)="hold()" />
-            <p-button label="Void" severity="danger" size="large" (onClick)="voidOpen = true" />
-          </div>
-        }
-        @if (v.sale.status === 'HELD') { <p-button label="Resume" size="large" (onClick)="resume()" /> }
-        @if (v.sale.status === 'COMPLETED') {
-          <p-message severity="success" [text]="'Change due: ' + v.sale.changeDue" />
-          <div class="row"><p-button label="Print receipt" icon="pi pi-print" size="large" (onClick)="print()" />
-            <p-button label="New sale" severity="secondary" size="large" (onClick)="reset()" /></div>
-        }
-      } @else { <p class="muted">Empty. Add a product to start.</p> }
-    </p-card>
-  </div>
-  @if (receipt()) { <pre class="receipt">{{ receipt() }}</pre> }
-  <p-dialog header="Void sale" [(visible)]="voidOpen" [modal]="true" [style]="{width:'24rem'}">
-    <input pInputText [(ngModel)]="voidReason" placeholder="Reason" style="width:100%">
-    <p><p-button label="Confirm void" severity="danger" (onClick)="confirmVoid()" [disabled]="!voidReason.trim()" /></p>
-  </p-dialog>
-  }`,
+          <form class="row" style="margin-top:8px" (submit)="addCoupon($event)">
+            <input class="grow" name="cp" [(ngModel)]="couponInput" placeholder="Coupon code" />
+            <button class="btn" type="submit">Apply</button>
+          </form>
+          @if (coupons().length) {
+            <p class="muted">Coupons: {{ coupons().join(', ') }}</p>
+          }
+
+          @if (cart(); as v) {
+            <div class="totals">
+              <div><span>Subtotal</span><span>{{ v.sale.subtotal | money }}</span></div>
+              <div><span>Discounts</span><span>−{{ v.sale.discountTotal | money }}</span></div>
+              <div><span>Tax</span><span>{{ v.sale.taxTotal | money }}</span></div>
+              <div class="grand"><span>Total</span><span>{{ v.sale.total | money }}</span></div>
+            </div>
+
+            <h2>Payment</h2>
+            @for (p of payments(); track $index) {
+              <div class="row"><span class="grow">{{ p.method }}{{ p.reference ? ' · ' + p.reference : '' }}</span>
+                <b>{{ p.amount | money }}</b>
+                <button class="btn sm" type="button" (click)="removePayment($index)">✕</button></div>
+            }
+            <form class="row" (submit)="addPayment($event)">
+              <select name="pm" [(ngModel)]="payMethod" style="width:120px">
+                <option>CASH</option><option>CARD</option><option>EWALLET</option>
+              </select>
+              <input class="grow" name="pa" type="number" step="0.01" [(ngModel)]="payAmount" placeholder="Amount" />
+              <input style="width:120px" name="pr" [(ngModel)]="payRef" placeholder="Ref" />
+              <button class="btn" type="submit">Add</button>
+              <button class="btn" type="button" (click)="exact()">Exact</button>
+            </form>
+            <p>Remaining: <b>{{ remaining() | money }}</b>
+              @if (change() > 0) { · Change: <b>{{ change() | money }}</b> }</p>
+
+            <div class="row">
+              <button class="btn" type="button" (click)="hold()" [disabled]="busy()">Hold</button>
+              <button class="btn danger" type="button" (click)="voidSale()" [disabled]="busy()">Void</button>
+              <button class="btn primary big grow" type="button" (click)="checkout()" [disabled]="busy() || remaining() > 0 || !lines().length">
+                Charge {{ v.sale.total | money }}
+              </button>
+            </div>
+          }
+        </section>
+      </div>
+    }
+
+    @if (heldOpen()) {
+      <div class="modal"><div class="card">
+        <h2>Held sales</h2>
+        @for (s of held(); track s.id) {
+          <div class="row"><span class="grow">#{{ s.receiptNo ?? s.id }} · {{ s.total | money }}</span>
+            <button class="btn sm primary" type="button" (click)="resume(s.id)">Resume</button></div>
+        } @empty { <p class="muted">None on this shift.</p> }
+        <button class="btn" type="button" (click)="heldOpen.set(false)">Close</button>
+      </div></div>
+    }
+
+    @if (done(); as d) {
+      <div class="modal"><div class="card">
+        <h2>Sale complete</h2>
+        @if (d.sale.changeDue > 0) { <p class="grand">Change due: <b>{{ d.sale.changeDue | money }}</b></p> }
+        <pre class="receipt">{{ receipt() }}</pre>
+        <div class="row">
+          <button class="btn" type="button" (click)="print()">Print</button>
+          <button class="btn primary grow" type="button" (click)="done.set(null)">New sale</button>
+        </div>
+      </div></div>
+    }
+  `,
 })
-export class Till implements OnInit {
-  private api = inject(ApiService);
-  private auth = inject(AuthService);
-  private notify = inject(NotifyService);
+export class TillComponent implements OnInit {
+  private readonly salesApi = inject(SalesApi);
+  private readonly shiftsApi = inject(ShiftsApi);
+  private readonly catalog = inject(CatalogApi);
+  private readonly ai = inject(AiApi);
+  private readonly auth = inject(AuthService);
+  private readonly notify = inject(NotifyService);
+  protected readonly terminal = inject(TerminalService);
 
-  shift = signal<Shift | null>(null);
-  view = signal<SaleView | null>(null);
-  results = signal<Product[]>([]);
-  pays = signal<PayLine[]>([]);
-  receipt = signal('');
-  error = signal('');
-  busy = signal(false);
-  methods: PaymentMethod[] = ['CASH', 'CARD', 'EWALLET'];
-  voidOpen = false; voidReason = '';
-  query = ''; coupon = ''; payMethod: PaymentMethod = 'CASH'; payAmount: number | null = null;
-  private coupons: string[] = [];
-  /** Generated once per cart and reused so retries return the same sale. */
-  private clientRef = crypto.randomUUID();
-  paid = computed(() => this.pays().reduce((s, p) => s + p.amount, 0));
+  protected readonly shift = signal<Shift | null>(null);
+  protected readonly shiftChecked = signal(false);
 
-  ngOnInit() {
-    this.api.get<Shift>('sales/shifts/current').subscribe({ next: s => this.shift.set(s), error: () => this.shift.set(null) });
-  }
+  // search
+  protected query = '';
+  protected readonly useAi = signal(false);
+  protected readonly searching = signal(false);
+  protected readonly searched = signal(false);
+  protected readonly results = signal<Card[]>([]);
+  protected readonly interpretation = signal('');
 
-  private fail = (e: unknown) => { this.busy.set(false); const a = toApiError(e); this.error.set([a.message, ...(a.details ?? [])].join(' | ')); };
+  // cart: draft is what we send, view is what the server computed
+  private readonly draft = signal<LineInput[]>([]);
+  protected readonly coupons = signal<string[]>([]);
+  protected readonly view = signal<SaleView | null>(null);
+  /** Set when the last line is removed: the server rejects an empty list (400), so the cart is hidden locally until an item is added. */
+  private readonly emptied = signal(false);
+  protected readonly cart = computed(() => (this.emptied() ? null : this.view()));
+  protected readonly lines = computed<SaleLine[]>(() => this.cart()?.lines ?? []);
+  protected readonly busy = signal(false);
+  private clientRef = uuid(); // once per cart, reused on retry
+  private syncing = false;
+  private dirty = false;
+  private goodCoupons: string[] = [];
 
-  find() {
-    const q = this.query.trim(); if (!q) return;
-    this.error.set('');
-    this.api.get<Product>(`catalog/products/barcode/${encodeURIComponent(q)}`).subscribe({
-      next: p => this.add(p),
-      error: () => this.api.get<Product>(`catalog/products/sku/${encodeURIComponent(q)}`).subscribe({
-        next: p => this.add(p),
-        // Name search: the brief gives no server-side filter, so filter one page client-side.
-        error: () => this.api.get<PageResult<Product>>('catalog/products', { page: 0, size: 200 }).subscribe({
-          next: r => this.results.set(r.items.filter(p => p.name.toLowerCase().includes(q.toLowerCase())).slice(0, 20)),
-          error: this.fail,
-        }),
-      }),
+  protected couponInput = '';
+  protected readonly editTax = signal<number | null>(null);
+  protected taxCode = '';
+  protected taxRate: number | null = null;
+  protected taxIncl = true;
+
+  // payment
+  protected readonly payments = signal<PaymentInput[]>([]);
+  protected payMethod: PaymentMethod = 'CASH';
+  protected payAmount: number | null = null;
+  protected payRef = '';
+  protected readonly paid = computed(() => this.payments().reduce((s, p) => s + p.amount, 0));
+  protected readonly remaining = computed(() => Math.max(0, round2((this.view()?.sale.total ?? 0) - this.paid())));
+  protected readonly change = computed(() => {
+    const cash = this.payments().filter((p) => p.method === 'CASH').reduce((s, p) => s + p.amount, 0);
+    return Math.max(0, round2(Math.min(cash, this.paid() - (this.view()?.sale.total ?? 0))));
+  });
+
+  protected readonly held = signal<Sale[]>([]);
+  protected readonly heldOpen = signal(false);
+  protected readonly done = signal<SaleView | null>(null);
+  protected readonly receipt = signal('');
+
+  ngOnInit(): void {
+    const tid = this.terminal.terminalId();
+    if (tid === null) {
+      this.shiftChecked.set(true); // the server finds a shift by terminal; the shift screen sets it
+    } else {
+      this.shiftsApi.current(tid).subscribe({
+        next: (s) => {
+          this.shift.set(s && s.status !== 'CLOSED' ? s : null);
+          this.shiftChecked.set(true);
+        },
+        error: () => this.shiftChecked.set(true),
+      });
+    }
+    this.catalog.products(0, 12).subscribe({
+      next: (r) => this.results.set(r.items),
+      error: () => undefined,
     });
   }
 
-  add(p: Product) { this.query = ''; this.results.set([]); this.change(p.id, 1); }
-
-  change(productId: number, delta: number) {
-    const lines = new Map<number, number>((this.view()?.lines ?? []).map(l => [l.productId, l.quantity]));
-    const q = (lines.get(productId) ?? 0) + delta;
-    if (q <= 0) lines.delete(productId); else lines.set(productId, q);
-    this.push([...lines].map(([productId, quantity]) => ({ productId, quantity })));
+  // ---------- search ----------
+  protected async search(ev: Event): Promise<void> {
+    ev.preventDefault();
+    const q = this.query.trim();
+    if (!q) return;
+    this.searching.set(true);
+    this.interpretation.set('');
+    try {
+      if (this.useAi()) {
+        const r = await firstValueFrom(this.ai.searchProducts({ query: q, storeId: this.storeId() }));
+        this.results.set(r.products);
+        this.interpretation.set(r.interpretation);
+      } else {
+        const exact = (await firstValueFrom(this.catalog.byBarcode(q))) ?? (/\s/.test(q) ? null : await firstValueFrom(this.catalog.bySku(q)));
+        if (exact) {
+          this.results.set([exact]);
+          this.query = '';
+          this.add(exact.id); // scanner: add straight to cart
+        } else {
+          // q matches name, SKU or barcode anywhere in the text (server side)
+          this.results.set((await firstValueFrom(this.catalog.products(0, 24, q))).items);
+        }
+      }
+      this.searched.set(true);
+    } catch {
+      /* interceptor already showed the reason */
+    } finally {
+      this.searching.set(false);
+    }
   }
 
-  applyCoupon() { if (this.coupon.trim()) { this.coupons.push(this.coupon.trim()); this.coupon = ''; this.push(this.currentLines()); } }
-  private currentLines(): CartLine[] { return (this.view()?.lines ?? []).map(l => ({ productId: l.productId, quantity: l.quantity })); }
-
-  private push(lines: CartLine[]) {
-    const u = this.auth.user(); const s = this.shift() as Record<string, unknown>;
-    const v = this.view();
-    const req = v
-      ? this.api.put<SaleView>(`sales/${v.sale.id}/lines`, { lines, couponCodes: this.coupons })
-      : this.api.post<SaleView>('sales', { clientRef: this.clientRef, storeId: s['storeId'] ?? u?.storeId, terminalId: s['terminalId'], customerId: null, lines, couponCodes: this.coupons });
-    req.subscribe({ next: r => { this.view.set(r); this.error.set(''); }, error: this.fail });
+  // ---------- cart ----------
+  protected add(productId: number): void {
+    this.draft.update((d) => {
+      const i = d.findIndex((l) => l.productId === productId);
+      return i < 0
+        ? [...d, { productId, quantity: 1 }]
+        : d.map((l, k) => (k === i ? { ...l, quantity: l.quantity + 1 } : l));
+    });
+    void this.sync();
+  }
+  protected bump(productId: number, delta: number): void {
+    this.draft.update((d) =>
+      d.map((l) => (l.productId === productId ? { ...l, quantity: l.quantity + delta } : l)).filter((l) => l.quantity > 0),
+    );
+    void this.sync();
+  }
+  protected remove(productId: number): void {
+    this.draft.update((d) => d.filter((l) => l.productId !== productId));
+    void this.sync();
+  }
+  protected toggleTax(l: SaleLine): void {
+    if (this.editTax() === l.productId) return this.editTax.set(null);
+    this.taxCode = l.taxCode;
+    this.taxRate = l.taxRate;
+    this.taxIncl = l.taxInclusive;
+    this.editTax.set(l.productId);
+  }
+  protected applyTax(productId: number): void {
+    if (!this.taxCode || this.taxRate == null) return;
+    const tax: TaxInput = { code: this.taxCode, rate: this.taxRate, inclusive: this.taxIncl };
+    this.draft.update((d) => d.map((l) => (l.productId === productId ? { ...l, tax } : l)));
+    this.editTax.set(null);
+    void this.sync();
+  }
+  protected addCoupon(ev: Event): void {
+    ev.preventDefault();
+    const c = this.couponInput.trim();
+    if (!c || this.coupons().includes(c)) return;
+    this.coupons.update((x) => [...x, c]);
+    this.couponInput = '';
+    void this.sync();
   }
 
-  addPay() { if (this.payAmount && this.payAmount > 0) { this.pays.update(p => [...p, { method: this.payMethod, amount: this.payAmount! }]); this.payAmount = null; } }
-
-  checkout() {
-    const v = this.view(); if (!v) return;
-    if (!this.pays().length && this.payAmount) this.addPay();
+  /** Create the sale on first change, then PUT lines. Taps made mid-request are coalesced. */
+  private async sync(): Promise<void> {
+    if (this.syncing) {
+      this.dirty = true;
+      return;
+    }
+    this.syncing = true;
     this.busy.set(true);
-    this.api.post<SaleView>(`sales/${v.sale.id}/checkout`, { payments: this.pays().map(p => ({ ...p, reference: null })) })
-      .subscribe({ next: r => { this.view.set(r); this.busy.set(false); }, error: this.fail });
+    try {
+      do {
+        this.dirty = false;
+        const body = { lines: this.draft(), couponCodes: this.coupons() };
+        const cur = this.view();
+        if (!body.lines.length) {
+          if (cur) this.emptied.set(true);
+          break;
+        }
+        this.emptied.set(false);
+        if (!cur) {
+          this.view.set(
+            await firstValueFrom(
+              this.salesApi.create({
+                clientRef: this.clientRef,
+                storeId: this.storeId() ?? 0,
+                terminalId: this.shift()?.terminalId ?? this.terminal.terminalId() ?? 0,
+                customerId: null,
+                ...body,
+              }),
+            ),
+          );
+        } else {
+          this.view.set(await firstValueFrom(this.salesApi.updateLines(cur.sale.id, body)));
+        }
+        this.goodCoupons = [...this.coupons()];
+      } while (this.dirty);
+    } catch {
+      // Roll the draft back to what the server last accepted.
+      const v = this.view();
+      this.draft.set(v ? fromView(v) : []);
+      this.coupons.set(this.goodCoupons);
+    } finally {
+      this.syncing = false;
+      this.busy.set(false);
+    }
   }
-  hold() { const v = this.view(); if (v) this.api.post<SaleView>(`sales/${v.sale.id}/hold`).subscribe({ next: r => { this.view.set(r); this.notify.ok('Sale held'); }, error: this.fail }); }
-  resume() { const v = this.view(); if (v) this.api.post<SaleView>(`sales/${v.sale.id}/resume`).subscribe({ next: r => this.view.set(r), error: this.fail }); }
-  confirmVoid() {
-    const v = this.view(); if (!v || !this.voidReason.trim()) return;
-    this.api.post(`sales/${v.sale.id}/void`, { reason: this.voidReason.trim() }).subscribe({
-      next: () => { this.voidOpen = false; this.voidReason = ''; this.notify.ok('Sale voided'); this.reset(); }, error: this.fail });
+
+  // ---------- payment & lifecycle ----------
+  protected addPayment(ev?: Event): void {
+    ev?.preventDefault();
+    if (!this.payAmount || this.payAmount <= 0) return;
+    this.payments.update((p) => [...p, { method: this.payMethod, amount: this.payAmount!, reference: this.payRef.trim() || null }]);
+    this.payAmount = null;
+    this.payRef = '';
   }
-  print() {
-    const v = this.view(); if (!v) return;
-    this.api.getText(`sales/${v.sale.id}/receipt`).subscribe({ next: t => { this.receipt.set(t); setTimeout(() => window.print(), 50); }, error: this.fail });
+  protected exact(): void {
+    this.payAmount = this.remaining();
   }
-  reset() { this.view.set(null); this.pays.set([]); this.coupons = []; this.receipt.set(''); this.clientRef = crypto.randomUUID(); }
+  protected removePayment(i: number): void {
+    this.payments.update((p) => p.filter((_, k) => k !== i));
+  }
+
+  protected async checkout(): Promise<void> {
+    const v = this.view();
+    if (!v) return;
+    this.busy.set(true);
+    try {
+      const final = await firstValueFrom(this.salesApi.checkout(v.sale.id, this.payments()));
+      this.receipt.set(await firstValueFrom(this.salesApi.receipt(v.sale.id)));
+      this.done.set(final);
+      this.reset();
+    } catch {
+      /* toast shown */
+    } finally {
+      this.busy.set(false);
+    }
+  }
+  protected async hold(): Promise<void> {
+    const v = this.view();
+    if (!v) return;
+    try {
+      await firstValueFrom(this.salesApi.hold(v.sale.id));
+      this.notify.success('Sale held.');
+      this.reset();
+    } catch {
+      /* toast shown */
+    }
+  }
+  protected async voidSale(): Promise<void> {
+    const v = this.view();
+    const reason = v && window.prompt('Reason for voiding this sale?');
+    if (!v || !reason) return;
+    try {
+      await firstValueFrom(this.salesApi.void(v.sale.id, reason));
+      this.notify.success('Sale voided.');
+      this.reset();
+    } catch {
+      /* toast shown */
+    }
+  }
+  protected async openHeld(): Promise<void> {
+    try {
+      const page = await firstValueFrom(
+        this.salesApi.list(0, 200, { status: 'HELD', storeId: this.storeId() ?? undefined }),
+      );
+      this.held.set(page.items);
+      this.heldOpen.set(true);
+    } catch {
+      /* toast shown */
+    }
+  }
+  protected async resume(id: number): Promise<void> {
+    try {
+      const v = await firstValueFrom(this.salesApi.resume(id));
+      this.clientRef = v.sale.clientRef;
+      this.view.set(v);
+      this.emptied.set(false);
+      this.draft.set(fromView(v));
+      this.coupons.set([]);
+      this.goodCoupons = [];
+      this.payments.set([]);
+      this.heldOpen.set(false);
+    } catch {
+      /* toast shown */
+    }
+  }
+  protected print(): void {
+    window.print();
+  }
+
+  private reset(): void {
+    this.draft.set([]);
+    this.coupons.set([]);
+    this.goodCoupons = [];
+    this.view.set(null);
+    this.emptied.set(false);
+    this.payments.set([]);
+    this.editTax.set(null);
+    this.clientRef = uuid();
+  }
+  private storeId(): number | null {
+    return this.shift()?.storeId ?? this.auth.storeId();
+  }
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+function fromView(v: SaleView): LineInput[] {
+  return v.lines.map((l) => ({
+    productId: l.productId,
+    quantity: l.quantity,
+    ...(l.taxOverridden ? { tax: { code: l.taxCode, rate: l.taxRate, inclusive: l.taxInclusive } } : {}),
+  }));
 }

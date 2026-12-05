@@ -1,61 +1,86 @@
 import { Component, inject, signal } from '@angular/core';
-import { FormBuilder, FormsModule, ReactiveFormsModule, Validators } from '@angular/forms';
-import { Router } from '@angular/router';
-import { ButtonModule } from 'primeng/button';
-import { CardModule } from 'primeng/card';
-import { InputTextModule } from 'primeng/inputtext';
-import { SelectButtonModule } from 'primeng/selectbutton';
-import { MessageModule } from 'primeng/message';
+import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
+import { ActivatedRoute, Router } from '@angular/router';
+import { ApiFailure, applyFieldErrors } from '../../core/api-failure';
 import { AuthService } from '../../core/auth.service';
-import { toApiError } from '../../core/notify.service';
 
 @Component({
   selector: 'app-login',
-  imports: [ReactiveFormsModule, FormsModule, ButtonModule, CardModule, InputTextModule, SelectButtonModule, MessageModule],
-  styles: [`.box { max-width:400px; margin:8vh auto; } .f { display:flex; flex-direction:column; gap:6px; margin-top:12px; }`],
+  imports: [ReactiveFormsModule],
   template: `
-    <p-card header="Sign in" class="box" styleClass="box">
-      <p-selectbutton [options]="modes" [ngModel]="mode()" (ngModelChange)="mode.set($event)" [ngModelOptions]="{standalone:true}" />
-      <form [formGroup]="form" (ngSubmit)="submit()">
-        <div class="f"><label for="tenant">Company code (blank for platform operator)</label>
-          <input pInputText id="tenant" formControlName="tenant" placeholder="DEFAULT"></div>
-        <div class="f"><label for="username">Username</label>
-          <input pInputText id="username" formControlName="username" autocomplete="username"></div>
-        @if (mode() === 'pin') {
-          <div class="f"><label for="pin">PIN (4-8 digits)</label>
-            <input pInputText id="pin" formControlName="pin" type="password" inputmode="numeric"></div>
-        } @else {
-          <div class="f"><label for="password">Password</label>
-            <input pInputText id="password" formControlName="password" type="password" autocomplete="current-password"></div>
-        }
-        @if (error()) { <p-message severity="error" [text]="error()" /> }
-        @for (d of details(); track d) { <p-message severity="warn" [text]="d" /> }
-        <p-button type="submit" label="Sign in" icon="pi pi-sign-in" size="large" styleClass="w-full" [loading]="busy()" />
-      </form>
-    </p-card>`,
-})
-export class Login {
-  private fb = inject(FormBuilder);
-  private auth = inject(AuthService);
-  private router = inject(Router);
-  modes = [{ label: 'Password', value: 'password' }, { label: 'PIN (till)', value: 'pin' }];
-  mode = signal<'password' | 'pin'>('password');
-  busy = signal(false);
-  error = signal('');
-  details = signal<string[]>([]);
-  form = this.fb.nonNullable.group({ tenant: 'DEFAULT', username: ['', Validators.required], password: '', pin: '' });
+    <form class="card login" [formGroup]="form" (ngSubmit)="submit()">
+      <h1>Sign in</h1>
+      @if (expired) {
+        <p class="banner warn">Your session expired. Please sign in again.</p>
+      }
+      <div class="seg" role="tablist">
+        <button type="button" [class.on]="!pin()" (click)="pin.set(false)">Password</button>
+        <button type="button" [class.on]="pin()" (click)="pin.set(true)">PIN (till)</button>
+      </div>
 
-  submit() {
+      <label>Company code
+        <input formControlName="tenant" autocomplete="organization" placeholder="DEFAULT (blank for platform)" />
+      </label>
+      <label>Username
+        <input formControlName="username" autocomplete="username" />
+        @if (form.controls.username.errors?.['server']) {
+          <small class="err">{{ form.controls.username.errors?.['server'] }}</small>
+        }
+      </label>
+      @if (pin()) {
+        <label>PIN (4–8 digits)
+          <input formControlName="pin" inputmode="numeric" type="password" autocomplete="off" />
+        </label>
+      } @else {
+        <label>Password
+          <input formControlName="password" type="password" autocomplete="current-password" />
+          @if (form.controls.password.errors?.['server']) {
+            <small class="err">{{ form.controls.password.errors?.['server'] }}</small>
+          }
+        </label>
+      }
+      @if (error()) {
+        <p class="banner err">{{ error() }}</p>
+      }
+      <button class="btn primary big" type="submit" [disabled]="busy()">{{ busy() ? 'Signing in…' : 'Sign in' }}</button>
+    </form>
+  `,
+})
+export class LoginComponent {
+  private readonly auth = inject(AuthService);
+  private readonly router = inject(Router);
+  protected readonly expired = !!inject(ActivatedRoute).snapshot.queryParamMap.get('expired');
+  protected readonly pin = signal(false);
+  protected readonly busy = signal(false);
+  protected readonly error = signal<string | null>(null);
+
+  protected readonly form = inject(FormBuilder).nonNullable.group({
+    tenant: [''],
+    username: ['', Validators.required],
+    password: [''],
+    pin: [''],
+  });
+
+  protected submit(): void {
     const v = this.form.getRawValue();
-    this.busy.set(true); this.error.set(''); this.details.set([]);
-    const req = this.mode() === 'pin' ? this.auth.pinLogin(v.tenant, v.username, v.pin) : this.auth.login(v.tenant, v.username, v.password);
-    req.subscribe({
-      next: () => this.router.navigate([this.auth.hasAny('PLATFORM_ADMIN') ? '/tenants' : '/till']),
-      error: e => {
-        const a = toApiError(e);
-        this.error.set(a.status === 429 ? 'Too many login attempts. Wait a moment.' : a.message);
-        this.details.set(a.details ?? []);
+    const tenant = v.tenant.trim() || undefined;
+    if (!v.username || (this.pin() ? !v.pin : !v.password)) {
+      this.error.set('Enter your credentials.');
+      return;
+    }
+    this.busy.set(true);
+    this.error.set(null);
+    const call = this.pin()
+      ? this.auth.pinLogin({ tenant, username: v.username, pin: v.pin })
+      : this.auth.login({ tenant, username: v.username, password: v.password });
+    call.subscribe({
+      next: () => void this.router.navigateByUrl(this.auth.homeUrl()),
+      error: (e: unknown) => {
         this.busy.set(false);
+        if (e instanceof ApiFailure) {
+          const rest = applyFieldErrors(this.form, e);
+          this.error.set(rest.length || !e.details.length ? e.message : null);
+        } else this.error.set('Sign-in failed.');
       },
     });
   }

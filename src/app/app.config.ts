@@ -1,21 +1,16 @@
-import { ApplicationConfig, provideBrowserGlobalErrorListeners, provideZoneChangeDetection } from '@angular/core';
+import { ApplicationConfig, provideBrowserGlobalErrorListeners } from '@angular/core';
 import { provideHttpClient, withInterceptors } from '@angular/common/http';
-import { provideRouter } from '@angular/router';
-import { provideAnimationsAsync } from '@angular/platform-browser/animations/async';
-import { providePrimeNG } from 'primeng/config';
-import { MessageService } from 'primeng/api';
-import Aura from '@primeuix/themes/aura';
+import { provideRouter, withComponentInputBinding } from '@angular/router';
 import { routes } from './app.routes';
+import { aiMockInterceptor } from './core/ai-mock.interceptor';
 import { authInterceptor, errorInterceptor } from './core/interceptors';
 
+// Zoneless (the Angular 22 default): state lives in signals, no zone.js.
 export const appConfig: ApplicationConfig = {
   providers: [
     provideBrowserGlobalErrorListeners(),
-    provideZoneChangeDetection({ eventCoalescing: true }),
-    provideRouter(routes),
-    provideHttpClient(withInterceptors([authInterceptor, errorInterceptor])),
-    provideAnimationsAsync(),
-    providePrimeNG({ theme: { preset: Aura, options: { darkModeSelector: false } } }),
-    MessageService,
+    provideRouter(routes, withComponentInputBinding()),
+    // Order matters: error (outermost, maps failures) -> auth (token, 401) -> AI mock (innermost).
+    provideHttpClient(withInterceptors([errorInterceptor, authInterceptor, aiMockInterceptor])),
   ],
 };
